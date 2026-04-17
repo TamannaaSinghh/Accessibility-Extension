@@ -1,0 +1,68 @@
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #111827; background: #f8fafc; }
+.wrap { max-width: 1200px; margin: 0 auto; padding: 0 20px; }
+
+header {
+  background: linear-gradient(135deg, #1e40af, #2563eb);
+  color: #fff;
+  padding: 24px 0 20px;
+}
+header h1 { margin: 0 0 4px; font-size: 22px; }
+header .meta { margin: 0; opacity: 0.9; font-size: 13px; }
+.actions { margin-top: 16px; }
+
+main { padding: 20px 0 60px; }
+section { background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 16px 20px; margin-bottom: 20px; }
+h2 { margin: 0 0 12px; font-size: 16px; }
+
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; }
+.stat { border: 1px solid #e5e7eb; border-radius: 6px; padding: 10px 12px; }
+.stat .label { font-size: 12px; color: #6b7280; text-transform: uppercase; letter-spacing: 0.5px; }
+.stat .value { font-size: 22px; font-weight: 700; margin-top: 2px; }
+.stat.critical .value { color: #b91c1c; }
+.stat.serious .value { color: #c2410c; }
+.stat.moderate .value { color: #a16207; }
+.stat.minor .value { color: #475569; }
+
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #e5e7eb; vertical-align: top; }
+th { background: #f1f5f9; font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.4px; color: #475569; }
+tr:hover td { background: #f8fafc; }
+td.url { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+td.url a { color: #2563eb; text-decoration: none; }
+td.url a:hover { text-decoration: underline; }
+
+.pass { color: #166534; font-weight: 600; }
+.fail { color: #b91c1c; font-weight: 600; }
+.impact-critical { color: #b91c1c; font-weight: 600; }
+.impact-serious { color: #c2410c; font-weight: 600; }
+.impact-moderate { color: #a16207; font-weight: 600; }
+.impact-minor { color: #475569; font-weight: 600; }
+
+button {
+  padding: 8px 16px;
+  font: inherit;
+  border-radius: 6px;
+  cursor: pointer;
+  border: 1px solid #1e40af;
+  background: #fff;
+  color: #1e40af;
+}
+button.primary { background: #1e40af; color: #fff; }
+button.primary:hover { background: #1e3a8a; }
+
+.hint { color: #6b7280; font-size: 12px; margin: 0 0 10px; }
+
+.issue-details {
+  background: #f1f5f9;
+  padding: 10px;
+  border-radius: 4px;
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  margin: 6px 0;
+}
+.issue-row.expanded + .issue-detail-row { display: table-row; }
+.issue-detail-row { display: none; }
+.issue-detail-row td { background: #fafbfc; padding-left: 40px; }
