@@ -40,9 +40,20 @@
         </div>
         <div class="text">
           <div class="title">Multi Page Scan</div>
-          <div class="sub">Up to 30 URLs from the page will be scanned</div>
+          <div class="sub">Crawls same-site links + sitemap.xml / robots.txt</div>
         </div>
         <button id="btn-scan-multi" class="scan">Scan</button>
+      </section>
+
+      <section class="options">
+        <label class="opt">
+          <span>Max URLs</span>
+          <input id="opt-max-urls" type="number" min="1" max="500" step="1" value="50" />
+        </label>
+        <label class="opt">
+          <span>Crawl depth</span>
+          <input id="opt-depth" type="number" min="1" max="5" step="1" value="1" />
+        </label>
       </section>
 
       <p id="status" class="status" hidden></p>

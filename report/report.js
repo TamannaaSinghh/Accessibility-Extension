@@ -28,8 +28,19 @@ function escape(s) {
     return;
   }
 
+  let modeLabel;
+  if (report.meta.mode === "single") {
+    modeLabel = "Single-page scan";
+  } else {
+    const breakdown = report.meta.depthStats
+      ? " · " + Object.entries(report.meta.depthStats)
+          .sort((a, b) => Number(a[0]) - Number(b[0]))
+          .map(([d, n]) => `d${d}:${n}`).join(" ")
+      : "";
+    modeLabel = `Multi-page scan (depth ${report.meta.crawlDepth ?? 1}, max ${report.meta.maxUrls ?? report.meta.totalPages})${breakdown}`;
+  }
   document.getElementById("meta").textContent =
-    `${report.meta.mode === "single" ? "Single-page scan" : "Multi-page scan"} · ${report.meta.totalPages} page(s) · generated ${new Date(report.meta.generatedAt).toLocaleString()} · seed: ${report.meta.seedUrl}`;
+    `${modeLabel} · ${report.meta.totalPages} page(s) · generated ${new Date(report.meta.generatedAt).toLocaleString()} · seed: ${report.meta.seedUrl}`;
 
   const totalViolations = report.issueRows.length;
   const byImpact = { critical: 0, serious: 0, moderate: 0, minor: 0 };
@@ -68,6 +79,7 @@ function escape(s) {
     urlCell.appendChild(a);
     pagesBody.appendChild(el("tr", {}, [
       urlCell,
+      el("td", {}, [String(p.depth ?? "")]),
       el("td", {}, [p.status]),
       el("td", {}, [String(p.violations)]),
       el("td", {}, [p.error || ""])

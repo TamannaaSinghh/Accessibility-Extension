@@ -1,10 +1,13 @@
 import { toCsv } from "./lib/csv-writer.js";
 import { ALL_AA_CRITERIA, extractCriteriaFromTags } from "./lib/wcag-tags.js";
 
-const MAX_MULTI_URLS = 30;
+const DEFAULT_MAX_URLS = 50;
+const DEFAULT_CRAWL_DEPTH = 1;
+const HARD_MAX_URLS = 500;
+const HARD_MAX_DEPTH = 5;
 const CONCURRENT_TABS = 5;
-const TAB_TIMEOUT_MS = 45_000;
-const SETTLE_MS = 1_200;
+const TAB_TIMEOUT_MS = 60_000;
+const SETTLE_MS = 2_500;
 
 const pending = new Map();
 const reports = new Map();
@@ -13,7 +16,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     try {
       if (msg.type === "SCAN_CURRENT") sendResponse(await scanCurrent(msg.tabId));
-      else if (msg.type === "SCAN_MULTI") sendResponse(await scanMulti(msg.tabId));
+      else if (msg.type === "SCAN_MULTI") sendResponse(await scanMulti(msg.tabId, msg.options));
       else if (msg.type === "SCAN_RESULT") sendResponse(handleResult(msg.payload, sender));
       else if (msg.type === "SCAN_ERROR") sendResponse(handleError(msg.payload, sender));
       else if (msg.type === "GET_REPORT") sendResponse({ ok: true, report: reports.get(msg.reportId) || null });
@@ -46,43 +49,89 @@ async function scanCurrent(tabId) {
   return { ok: true, reportId };
 }
 
-async function scanMulti(tabId) {
+async function scanMulti(tabId, options) {
+  const maxUrls = clamp(parseInt(options?.maxUrls, 10) || DEFAULT_MAX_URLS, 1, HARD_MAX_URLS);
+  const crawlDepth = clamp(parseInt(options?.crawlDepth, 10) || DEFAULT_CRAWL_DEPTH, 1, HARD_MAX_DEPTH);
+
   const tab = await chrome.tabs.get(tabId);
-  const links = await collectLinks(tabId);
   const startUrl = tab.url;
-  const urls = dedupe([startUrl, ...links]).slice(0, MAX_MULTI_URLS);
-
+  const seen = new Set([startUrl]);
   const results = [];
-  results.push({ url: startUrl, title: tab.title, ...(await scanInExistingTab(tabId)) });
+  const depthStats = { 0: 1 };
 
-  const rest = urls.filter(u => u !== startUrl);
-  const queue = [...rest];
-  const active = new Set();
+  const startScan = await scanInExistingTab(tabId);
+  results.push({ url: startUrl, title: tab.title, depth: 0, ...startScan });
+  const startLinks = await collectLinks(tabId);
 
-  async function launch(url) {
-    try {
-      const r = await scanInNewTab(url);
-      results.push({ url, ...r });
-    } catch (err) {
-      results.push({ url, error: String(err?.message || err), violations: [], passes: [], incomplete: [], inapplicable: [] });
+  const seedOrigin = safeOrigin(startUrl);
+  const sitemapUrls = seedOrigin ? await discoverSeedUrls(seedOrigin) : [];
+  const sitemapNew = sitemapUrls.filter(u => !seen.has(u));
+  console.log(`[EU] discovery — start links: ${startLinks.length}, sitemap/robots: ${sitemapUrls.length} (${sitemapNew.length} new)`);
+
+  const initialFrontier = [];
+  if (startLinks.length) initialFrontier.push(startLinks);
+  if (sitemapNew.length) initialFrontier.push(sitemapNew);
+  let frontierLinks = initialFrontier;
+  let remainingBudget = Math.max(0, maxUrls - 1);
+
+  for (let depth = 1; depth <= crawlDepth; depth++) {
+    if (remainingBudget <= 0 || !frontierLinks.length) break;
+
+    const levelsLeft = crawlDepth - depth + 1;
+    const levelBudget = Math.max(1, Math.ceil(remainingBudget / levelsLeft));
+
+    const toScan = [];
+    outer: for (const links of frontierLinks) {
+      for (const link of links) {
+        if (toScan.length >= levelBudget) break outer;
+        if (!seen.has(link)) {
+          seen.add(link);
+          toScan.push(link);
+        }
+      }
     }
-  }
+    if (!toScan.length) break;
 
-  function pump() {
-    while (active.size < CONCURRENT_TABS && queue.length) {
-      const url = queue.shift();
-      const p = launch(url).finally(() => { active.delete(p); });
-      active.add(p);
+    remainingBudget -= toScan.length;
+    depthStats[depth] = toScan.length;
+    console.log(`[EU] depth ${depth}/${crawlDepth}: scanning ${toScan.length} URLs (budget=${levelBudget}, remaining=${remainingBudget})`);
+
+    const collectForNext = depth < crawlDepth;
+    const queue = [...toScan];
+    const active = new Set();
+    const nextLinks = [];
+
+    async function launch(url) {
+      try {
+        const r = await scanInNewTab(url, collectForNext);
+        const { links, ...scan } = r;
+        results.push({ url, depth, ...scan });
+        if (collectForNext && links && links.length) nextLinks.push(links);
+      } catch (err) {
+        console.warn(`[EU] scan failed at depth ${depth}: ${url}`, err);
+        results.push({ url, depth, error: String(err?.message || err), violations: [], passes: [], incomplete: [], inapplicable: [] });
+      }
     }
-  }
 
-  pump();
-  while (active.size > 0) {
-    await Promise.race(active);
+    function pump() {
+      while (active.size < CONCURRENT_TABS && queue.length) {
+        const url = queue.shift();
+        const p = launch(url).finally(() => { active.delete(p); });
+        active.add(p);
+      }
+    }
+
     pump();
+    while (active.size > 0) {
+      await Promise.race(active);
+      pump();
+    }
+
+    frontierLinks = nextLinks;
   }
 
-  const report = buildReport(results, { mode: "multi", seedUrl: startUrl });
+  console.log(`[EU] crawl complete — pages per depth:`, depthStats);
+  const report = buildReport(results, { mode: "multi", seedUrl: startUrl, maxUrls, crawlDepth, depthStats });
   const reportId = `r-${Date.now()}`;
   reports.set(reportId, report);
   await chrome.tabs.create({ url: chrome.runtime.getURL(`report/report.html?id=${reportId}`) });
@@ -92,20 +141,98 @@ async function scanMulti(tabId) {
 async function collectLinks(tabId) {
   const [{ result }] = await chrome.scripting.executeScript({
     target: { tabId },
-    func: () => {
+    func: async () => {
+      const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+      try {
+        Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+        Object.defineProperty(document, "hidden", { value: false, configurable: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+      } catch {}
+
+      const selector = 'a[href], area[href], [data-href], [data-url], [data-to], [data-path], [role="link"]';
+
+      async function scrollAll() {
+        const doc = document.documentElement;
+        const originY = window.scrollY;
+        let lastHeight = -1;
+        for (let i = 0; i < 20; i++) {
+          const h = Math.max(doc.scrollHeight, document.body?.scrollHeight || 0);
+          if (h === lastHeight && i > 2) break;
+          lastHeight = h;
+          window.scrollTo(0, h);
+          const scrollables = [...document.querySelectorAll("*")].filter(el => {
+            if (!(el instanceof HTMLElement)) return false;
+            const s = getComputedStyle(el);
+            return (s.overflowY === "auto" || s.overflowY === "scroll") && el.scrollHeight > el.clientHeight + 50;
+          });
+          for (const el of scrollables) el.scrollTop = el.scrollHeight;
+          await sleep(350);
+        }
+        window.scrollTo(0, originY);
+        await sleep(200);
+      }
+
+      async function waitStable() {
+        let prev = -1, stableFor = 0;
+        const start = Date.now();
+        while (Date.now() - start < 10000) {
+          const count = document.querySelectorAll(selector).length;
+          if (count === prev) {
+            stableFor += 300;
+            if (count > 0 && stableFor >= 600) break;
+          } else {
+            prev = count;
+            stableFor = 0;
+          }
+          await sleep(300);
+        }
+      }
+
+      await waitStable();
+      await scrollAll();
+      await waitStable();
+
       const loc = location;
       const seen = new Set();
       const out = [];
-      for (const a of document.querySelectorAll("a[href]")) {
+      const ASSET_RX = /\.(js|mjs|css|png|jpg|jpeg|gif|svg|ico|webp|webm|avif|woff2?|ttf|eot|otf|mp4|mp3|wav|pdf|json|xml|txt|map|zip|gz|br)$/i;
+      const SKIP_PREFIX = ["/_next/", "/_nuxt/", "/__nextjs", "/static/", "/assets/", "/api/", "/cdn-cgi/"];
+
+      function tryAdd(raw) {
+        if (!raw || typeof raw !== "string") return;
+        raw = raw.trim();
+        if (!raw || raw.startsWith("#") || raw.startsWith("javascript:") || raw.startsWith("mailto:") || raw.startsWith("tel:")) return;
         try {
-          const u = new URL(a.getAttribute("href"), loc.href);
-          if (u.protocol !== "http:" && u.protocol !== "https:") continue;
-          if (u.hostname !== loc.hostname) continue;
+          const u = new URL(raw, loc.href);
+          if (u.protocol !== "http:" && u.protocol !== "https:") return;
+          if (u.hostname !== loc.hostname) return;
+          const p = u.pathname;
+          if (SKIP_PREFIX.some(pre => p.startsWith(pre))) return;
+          if (ASSET_RX.test(p)) return;
           u.hash = "";
           const s = u.toString();
           if (!seen.has(s) && s !== loc.href) { seen.add(s); out.push(s); }
         } catch {}
       }
+
+      for (const el of document.querySelectorAll(selector)) {
+        const href =
+          el.getAttribute("href") ||
+          el.getAttribute("data-href") ||
+          el.getAttribute("data-url") ||
+          el.getAttribute("data-to") ||
+          el.getAttribute("data-path");
+        tryAdd(href);
+      }
+
+      const PATH_RX = /"(\/[A-Za-z0-9_\-\/.]{1,200})"/g;
+      for (const script of document.querySelectorAll('script[type="application/json"], script#__NEXT_DATA__, script#__NUXT_DATA__, script[data-n-data]')) {
+        const text = script.textContent || "";
+        if (!text || text.length > 2_000_000) continue;
+        for (const m of text.matchAll(PATH_RX)) tryAdd(m[1]);
+      }
+
       return out;
     }
   });
@@ -117,13 +244,22 @@ async function scanInExistingTab(tabId) {
   return runContentScan(tabId);
 }
 
-async function scanInNewTab(url) {
+async function scanInNewTab(url, collectNextLinks = false) {
   const tab = await chrome.tabs.create({ url, active: false });
   try {
     await waitForTabComplete(tab.id, TAB_TIMEOUT_MS);
     await sleep(SETTLE_MS);
     await injectAxe(tab.id);
     const r = await runContentScan(tab.id);
+    if (collectNextLinks) {
+      try {
+        r.links = await collectLinks(tab.id);
+        console.log(`[EU]   ${url} → ${r.links.length} link(s)`);
+      } catch (err) {
+        console.warn(`[EU]   ${url} → collectLinks failed`, err);
+        r.links = [];
+      }
+    }
     return r;
   } finally {
     try { await chrome.tabs.remove(tab.id); } catch {}
@@ -232,6 +368,7 @@ function buildReport(pages, meta) {
 
   const pagesRows = pages.map(p => ({
     url: p.url,
+    depth: p.depth ?? "",
     status: p.error ? "failed" : "scanned",
     violations: (p.violations || []).length,
     error: p.error || ""
@@ -259,7 +396,7 @@ async function downloadCsv(reportId) {
     report.issueRows
   );
   const pagesCsv = toCsv(
-    ["url", "status", "violations", "error"],
+    ["url", "depth", "status", "violations", "error"],
     report.pagesRows
   );
 
@@ -288,6 +425,61 @@ function safeHost(u) {
 }
 function dedupe(arr) { return [...new Set(arr)]; }
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
+function safeOrigin(u) { try { return new URL(u).origin; } catch { return null; } }
+
+async function discoverSeedUrls(origin) {
+  const sitemapCandidates = new Set([`${origin}/sitemap.xml`, `${origin}/sitemap_index.xml`]);
+  try {
+    const res = await fetch(`${origin}/robots.txt`, { credentials: "omit", cache: "no-store" });
+    if (res.ok) {
+      const txt = await res.text();
+      for (const m of txt.matchAll(/sitemap:\s*(\S+)/gi)) {
+        try { sitemapCandidates.add(new URL(m[1], origin).toString()); } catch {}
+      }
+    }
+  } catch {}
+
+  const found = new Set();
+  const visited = new Set();
+  for (const sm of sitemapCandidates) {
+    await walkSitemap(sm, origin, visited, found, 0);
+  }
+  return [...found];
+}
+
+async function walkSitemap(sitemapUrl, origin, visited, found, depth) {
+  if (depth > 2 || visited.has(sitemapUrl) || found.size > HARD_MAX_URLS * 4) return;
+  visited.add(sitemapUrl);
+  let text;
+  try {
+    const res = await fetch(sitemapUrl, { credentials: "omit", cache: "no-store" });
+    if (!res.ok) return;
+    text = await res.text();
+  } catch { return; }
+
+  const isIndex = /<sitemapindex[\s>]/i.test(text);
+  const locs = [...text.matchAll(/<loc>\s*([^<]+?)\s*<\/loc>/gi)].map(m => m[1]);
+
+  if (isIndex) {
+    for (const loc of locs) {
+      try {
+        const u = new URL(loc);
+        if (u.origin === origin) await walkSitemap(u.toString(), origin, visited, found, depth + 1);
+      } catch {}
+    }
+  } else {
+    for (const loc of locs) {
+      try {
+        const u = new URL(loc);
+        if (u.origin !== origin) continue;
+        if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+        u.hash = "";
+        found.add(u.toString());
+      } catch {}
+    }
+  }
+}
 
 function waitForTabComplete(tabId, timeoutMs) {
   return new Promise((resolve, reject) => {
